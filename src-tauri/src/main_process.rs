@@ -67,6 +67,8 @@ struct State {
     /// Windows that announced `script-connected`.
     scripts: Vec<Weak<Host>>,
     pending_close_dbs: Vec<tokio::sync::oneshot::Sender<()>>,
+    /// Last `$zapp.requestRelaunch` honoured ([`MainProcess::relaunch`]).
+    last_relaunch: Option<std::time::Instant>,
 }
 
 pub struct MainProcess {
@@ -86,6 +88,10 @@ pub struct MainProcess {
 }
 
 const STORAGE_STORE: &str = "compola-storage";
+
+/// A renderer asking to relaunch again within this window is refused: a startup that asks on every load would
+/// otherwise reload forever.
+const RELAUNCH_GUARD: Duration = Duration::from_secs(10 * 60);
 
 impl MainProcess {
     pub fn new(app: AppHandle, account: Arc<crate::account::Account>, platform: Arc<Platform>, asar: Arc<AsarArchive>) -> Arc<Self> {
@@ -315,6 +321,34 @@ impl MainProcess {
         self.emit(MainEvent::LoggedOut);
     }
 
+    /// `$zapp.requestRelaunch`: Electron main quits and relaunches the app (`appQuitFlow.relaunch`). The renderer asks
+    /// for it at startup right after it renewed the session (`/api/exta/rnw`: a new `zpw_sek` through `setAppCookie`
+    /// and a new refresh token), and stops its startup there, waiting for the relaunch. Unanswered, the account stayed
+    /// half signed in on a session the server had just replaced, until Zalo signed it out. Here this account's
+    /// renderers start over, as at a launch; the (renewed) session cookie stays.
+    pub fn relaunch(self: &Arc<Self>) {
+        {
+            let mut st = self.state.lock();
+            let now = std::time::Instant::now();
+            if st.last_relaunch.is_some_and(|t| now.duration_since(t) < RELAUNCH_GUARD) {
+                log::warn!("relaunch requested again within {} min — ignored (account {})", RELAUNCH_GUARD.as_secs() / 60, self.account.id());
+                return;
+            }
+            st.last_relaunch = Some(now);
+        }
+        let session = self.has_session();
+        log::info!("renderer requested relaunch (account {}, session cookie: {session}) — restarting its renderers", self.account.id());
+        if !session {
+            self.back_to_login();
+            return;
+        }
+        self.reset_account_state();
+        self.start_shared_worker();
+        if let Some(h) = self.host() {
+            h.load(Page::Main, &self.page_query(false));
+        }
+    }
+
     /// Logout from the UI: clears the session cookies, then the login page.
     pub fn logout(self: &Arc<Self>) {
         self.jar().clear_zalo();
@@ -409,6 +443,16 @@ impl MainProcess {
                     }
                     Ok(undef())
                 }
+            });
+        }
+
+        {
+            let me = me.clone();
+            reg.handle("request_relaunch", move |_, _| {
+                if let Some(m) = me() {
+                    m.relaunch();
+                }
+                async { Ok(undef()) }
             });
         }
 
