@@ -264,6 +264,17 @@ async fn openable_file(app: &tauri::AppHandle, url: &str, account: Option<&str>)
 pub async fn media_open_file(app: tauri::AppHandle, url: String, name: Option<String>, account: Option<String>) -> Result<OpenOutcome, String> {
     let file = openable_file(&app, &url, account.as_deref()).await.map_err(|e| e.to_string())?;
     let name = name.unwrap_or_default();
+    // The cache names files by a hash of their URL, with no extension: opened as is, the system picked the app by
+    // content sniffing at best (a PDF came up in TextEdit). The file is opened under the sender's name instead.
+    let file = if url.starts_with("file:") {
+        file
+    } else {
+        let (cached, display, origin) = (file.clone(), name.clone(), url.clone());
+        tokio::task::spawn_blocking(move || staged_under_name(&cached, &display, &origin))
+            .await
+            .map_err(|e| e.to_string())?
+            .unwrap_or(file)
+    };
     let check = file.clone();
     let revealed = tokio::task::spawn_blocking(move || open::may_execute(&check, &name)).await.map_err(|e| e.to_string())?;
     if revealed {
@@ -272,6 +283,29 @@ pub async fn media_open_file(app: tauri::AppHandle, url: String, name: Option<St
         tauri_plugin_opener::open_path(&file, None::<&str>).map_err(|e| e.to_string())?;
     }
     Ok(OpenOutcome { path: file.to_string_lossy().into_owned(), revealed })
+}
+
+/// `cached` (a cache file, named by hash) linked — or copied — as `<temp>/Compola/open/<hash>/<name>`, `name` being
+/// the sender's file name made safe for the file system. None when there is no usable name or staging failed.
+fn staged_under_name(cached: &Path, name: &str, origin: &str) -> Option<PathBuf> {
+    let name = crate::remote::safe_file_name(name)?;
+    let name: String = name.chars().map(|c| if matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect();
+    let key = cached.file_name()?.to_string_lossy().into_owned();
+    let dir = std::env::temp_dir().join("Compola").join("open").join(key);
+    let staged = dir.join(&name);
+    let size = |p: &Path| std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len());
+    if size(&staged).is_some() && size(&staged) == size(cached) {
+        return Some(staged);
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    let _ = std::fs::remove_file(&staged);
+    if std::fs::hard_link(cached, &staged).is_err() {
+        std::fs::copy(cached, &staged).ok()?;
+        if let Ok(origin) = url::Url::parse(origin) {
+            cache::apply_quarantine(&staged, &origin);
+        }
+    }
+    Some(staged)
 }
 
 enum Source {
@@ -314,6 +348,23 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn cached_files_open_under_the_sender_s_name() {
+        let dir = std::env::temp_dir().join(format!("compola-stage-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cached = dir.join(format!("{}", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&cached, b"%PDF-1.4").unwrap();
+        let staged = staged_under_name(&cached, "SAL-QTN-2026-00720.pdf", "https://f1.zdn.vn/a").unwrap();
+        assert_eq!(staged.file_name().unwrap(), "SAL-QTN-2026-00720.pdf");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"%PDF-1.4");
+        // Again: the same staged file; names are made safe; no name, no staging.
+        assert_eq!(staged_under_name(&cached, "SAL-QTN-2026-00720.pdf", "https://f1.zdn.vn/a").unwrap(), staged);
+        assert_eq!(staged_under_name(&cached, "../a:b?.pdf", "https://f1.zdn.vn/a").unwrap().file_name().unwrap(), "a_b_.pdf");
+        assert!(staged_under_name(&cached, "  ", "https://f1.zdn.vn/a").is_none());
+        let _ = std::fs::remove_dir_all(staged.parent().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn doh_only_for_zalo_cdn_hosts() {

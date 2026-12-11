@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 pub use client::Client;
+pub use server::safe_file_name;
 
 pub const DEFAULT_PORT: u16 = 39218;
 /// UI event about Compola Server: `{kind: "changed"}`, `{kind: "connection", …}`, `{kind: "joinProgress", …}`,
