@@ -5,6 +5,7 @@ use regex::bytes::Regex as BytesRegex;
 
 pub fn apply(path: &str, data: Vec<u8>) -> Vec<u8> {
     let is_js = path.ends_with(".js");
+    let data = if is_js { forward_zsymb(data) } else { data };
     if path.starts_with("/dal-worker.") && is_js {
         let mut out = worker_prelude().into_bytes();
         out.extend_from_slice(&data);
@@ -21,6 +22,34 @@ pub fn apply(path: &str, data: Vec<u8>) -> Vec<u8> {
         return patch_sync_global_id_resolver(data);
     }
     data
+}
+
+/// Zalo's base logger (`this.zsymb=(l,n,...a)=>{if(!this.enabled)return;…`) also hands every line to
+/// `self.__compolaZsymb` (console.js), which keeps the sign-in and session ones for the engine log. Zalo's own
+/// logging is unchanged; where the hook is absent (workers) the call is skipped.
+pub fn forward_zsymb(data: Vec<u8>) -> Vec<u8> {
+    const HEAD: &[u8] = b"this.zsymb=(";
+    let Some(first) = find(&data, HEAD, 0) else { return data };
+    static SHAPE: std::sync::OnceLock<BytesRegex> = std::sync::OnceLock::new();
+    let shape = SHAPE.get_or_init(|| BytesRegex::new(r"^this\.zsymb=\(([A-Za-z_$][A-Za-z0-9_$]*),([A-Za-z_$][A-Za-z0-9_$]*),\.\.\.([A-Za-z_$][A-Za-z0-9_$]*)\)=>\{if\(!this\.enabled\)return;").unwrap());
+    let mut out = Vec::with_capacity(data.len() + 128);
+    let mut copied = 0;
+    let mut at = Some(first);
+    while let Some(i) = at {
+        if let Some(c) = shape.captures(&data[i..]) {
+            let body = i + c.get(0).unwrap().end() - "if(!this.enabled)return;".len();
+            let (l, n, a) = (String::from_utf8_lossy(&c[1]), String::from_utf8_lossy(&c[2]), String::from_utf8_lossy(&c[3]));
+            out.extend_from_slice(&data[copied..body]);
+            out.extend_from_slice(format!("try{{self.__compolaZsymb&&self.__compolaZsymb({l},{n},{a})}}catch(__e){{}}").as_bytes());
+            copied = body;
+        }
+        at = find(&data, HEAD, i + HEAD.len());
+    }
+    if copied == 0 {
+        return data;
+    }
+    out.extend_from_slice(&data[copied..]);
+    out
 }
 
 fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
@@ -178,6 +207,20 @@ pub fn worker_prelude() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwards_zalo_logger_lines() {
+        let src = b"a;this.zsymb=(e,t,...n)=>{if(!this.enabled)return;const a=1};b;this.zsymb=(A,I,...g)=>{if(!this.enabled)return;x}".to_vec();
+        let out = String::from_utf8(forward_zsymb(src)).unwrap();
+        assert_eq!(
+            out,
+            "a;this.zsymb=(e,t,...n)=>{try{self.__compolaZsymb&&self.__compolaZsymb(e,t,n)}catch(__e){}if(!this.enabled)return;const a=1};\
+             b;this.zsymb=(A,I,...g)=>{try{self.__compolaZsymb&&self.__compolaZsymb(A,I,g)}catch(__e){}if(!this.enabled)return;x}"
+        );
+        // Other shapes (the delegating wrappers) are left alone.
+        let other = b"this.zsymb=(...e)=>{this.logDefault(\"zsymb\",...e)}".to_vec();
+        assert_eq!(forward_zsymb(other.clone()), other);
+    }
 
     #[test]
     fn exposes_require() {

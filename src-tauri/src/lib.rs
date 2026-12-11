@@ -108,9 +108,14 @@ fn init_logging() {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    // Keep one previous run.
+    // Keep the last runs: engine.previous.log (the one before), then engine.previous-2.log … -5.log, so a sign-out
+    // that showed after an update or a restart can still be traced back a few days.
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
-        let _ = std::fs::rename(&path, path.with_file_name("engine.previous.log"));
+        let older = |n: u32| path.with_file_name(if n == 1 { "engine.previous.log".to_owned() } else { format!("engine.previous-{n}.log") });
+        for n in (1..PREVIOUS_LOGS).rev() {
+            let _ = std::fs::rename(older(n), older(n + 1));
+        }
+        let _ = std::fs::rename(&path, older(1));
     }
     if let Ok(mut f) = FILE.lock() {
         f.file = open(&path);
@@ -118,6 +123,26 @@ fn init_logging() {
     let _ = log::set_logger(&LOGGER);
     log::set_max_level(log::LevelFilter::Debug);
     log::info!("Compola {} ({} {}) — log {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH, path.display());
+}
+
+const PREVIOUS_LOGS: u32 = 5;
+
+/// Logs a wall-clock jump: the Mac slept (or the process was suspended). Zalo's sockets drop then and its session is
+/// checked again on wake, so a sign-out right after one is worth seeing in the log.
+fn watch_sleep() {
+    tauri::async_runtime::spawn(async {
+        let mut last = std::time::SystemTime::now();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            let now = std::time::SystemTime::now();
+            if let Ok(gap) = now.duration_since(last) {
+                if gap > std::time::Duration::from_secs(120) {
+                    log::info!("woke after ~{} min asleep (or suspended)", gap.as_secs() / 60);
+                }
+            }
+            last = now;
+        }
+    });
 }
 
 /// Settings › Engine › "Mở tệp nhật ký": shows the log file in Finder / Explorer.
@@ -177,6 +202,7 @@ pub fn run() {
             }
             remote.start();
             updater::start(app.handle());
+            watch_sleep();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -294,6 +320,7 @@ pub fn run() {
         .run(|app, event| {
             // main `stop()`: the native helpers do not outlive the app.
             if let tauri::RunEvent::Exit = event {
+                log::info!("app exiting");
                 // What each account showed, so the next launch opens on it at once (engine.rs startup cache).
                 if let Some(a) = app.try_state::<std::sync::Arc<account::Accounts>>() {
                     for engine in a.engines() {

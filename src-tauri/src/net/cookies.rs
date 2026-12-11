@@ -53,6 +53,16 @@ impl CookieJar {
         for (k, v) in headers {
             if k.eq_ignore_ascii_case("set-cookie") && store.parse(v, url).is_ok() {
                 changed = true;
+                // When the server replaces or clears the session (no value logged).
+                if let Some(rest) = v.strip_prefix("zpw_sek=") {
+                    let value = rest.split(';').next().unwrap_or("");
+                    let cleared = value.is_empty() || v.contains("1970");
+                    if cleared {
+                        log::warn!("session cookie cleared by {}{}", url.host_str().unwrap_or(""), url.path());
+                    } else {
+                        log::info!("session cookie replaced by {}{} → fp {}", url.host_str().unwrap_or(""), url.path(), value_fingerprint(value));
+                    }
+                }
             }
         }
         if changed {
@@ -106,10 +116,37 @@ impl CookieJar {
         self.save(&store);
     }
 
+    /// The session cookies as the log may show them: domain, expiry and a short fingerprint of the value (so two
+    /// runs can be compared without the value itself in the log).
+    pub fn session_summary(&self) -> String {
+        let store = self.store.lock();
+        let parts: Vec<String> = store
+            .iter_any()
+            .filter(|c| c.name() == "zpw_sek")
+            .map(|c| {
+                let expires = c.expires_datetime().map_or("session".to_owned(), |t| {
+                    let state = if t <= cookie::time::OffsetDateTime::now_utc() { " expired" } else { "" };
+                    format!("{}-{:02}-{:02} {:02}:{:02}Z{state}", t.year(), u8::from(t.month()), t.day(), t.hour(), t.minute())
+                });
+                format!("{} until {expires} fp {}", c.domain().unwrap_or("?"), value_fingerprint(c.value()))
+            })
+            .collect();
+        if parts.is_empty() { "none".into() } else { parts.join("; ") }
+    }
+
     pub fn has_session(&self) -> bool {
         let url = url::Url::parse(AUTH_URL).unwrap();
         self.store.lock().get_request_values(&url).any(|(n, v)| n == "zpw_sek" && !v.is_empty())
     }
+}
+
+/// First 8 hex digits of the value's SHA-256: tells cookies apart in a log without revealing them.
+pub fn value_fingerprint(value: &str) -> String {
+    use sha2::Digest;
+    if value.is_empty() {
+        return "empty".into();
+    }
+    hex::encode(&sha2::Sha256::digest(value.as_bytes())[..4])
 }
 
 pub fn is_zalo_domain(domain: &str) -> bool {

@@ -184,6 +184,16 @@ pub struct Engine {
 /// `qr-id` poll result meaning "scanned once; show the second (device-linking) QR".
 const SECOND_QR_REQUIRED_CODE: i64 = -20;
 
+/// Zalo API `error_code` for "the session key was improperly submitted or has expired".
+const SESSION_INVALID_CODE: i64 = 102;
+
+/// The `error_code` a Zalo API body leads with (`{"error_code":102,…`), read without parsing the rest.
+fn leading_error_code(body: &[u8]) -> Option<i64> {
+    let rest = body.strip_prefix(b"{\"error_code\":")?;
+    let end = rest.iter().position(|b| !(b.is_ascii_digit() || *b == b'-')).unwrap_or(rest.len());
+    std::str::from_utf8(&rest[..end]).ok()?.parse().ok()
+}
+
 impl Engine {
     pub fn new(app: AppHandle, account: Arc<crate::account::Account>) -> Arc<Self> {
         let started = std::time::Instant::now();
@@ -461,7 +471,14 @@ impl Engine {
         let _ = main.registry.set(Arc::new(registry));
         *self.main.lock() = Some(main.clone());
 
-        log::info!("engine start — Zalo {} (client {}), session cookie: {}", info.version, info.client_version, main.has_session());
+        log::info!(
+            "engine start — Zalo {} (client {}), session cookie: {}, computer name: {}",
+            info.version,
+            info.client_version,
+            main.has_session(),
+            crate::sys::hostname()
+        );
+        log::info!("[{}] session cookies at start: {}", self.id(), main.session_summary());
         self.set_phase(if main.has_session() { Phase::SigningIn } else { Phase::Login { login: LoginState::default(), notice: None } });
         if let Err(e) = main.start() {
             log::error!("host start failed: {e}");
@@ -507,6 +524,7 @@ impl Engine {
 
     pub fn log_out(&self) {
         let Some(main) = self.main_process() else { return };
+        log::warn!("[{}] signed out by Compola (session cookies cleared)", self.id());
         main.jar_clear();
         main.reset_account_state();
         if let Some(a) = self.automation() {
@@ -573,6 +591,15 @@ impl Engine {
 
     /// Responses of interest passing through the proxy: QR login long-polls and the kick-out notice.
     pub fn observe_response(&self, url: &url::Url, status: u16, body: &[u8]) {
+        // Sign-in diagnostics: what Zalo's session endpoints answered, and any call refused for its session
+        // (102). Paths only: the parameters are encrypted and the cookies stay out of the log.
+        let path = url.path();
+        let code = leading_error_code(body);
+        if ["/api/login/", "/api/exta/", "/api/session/"].iter().any(|p| path.starts_with(p)) && !path.ends_with("/reqqr") {
+            log::info!("[{}] auth {}{path} → HTTP {status}, error_code {}", self.id(), url.host_str().unwrap_or(""), code.map_or("?".into(), |c| c.to_string()));
+        } else if code == Some(SESSION_INVALID_CODE) {
+            log::warn!("[{}] session refused (102) by {}{path}", self.id(), url.host_str().unwrap_or(""));
+        }
         if url.path().ends_with("/api/session/kickout-info") {
             log::info!("session kicked by server");
             self.inner.lock().sign_out_notice = Some("Tài khoản của bạn vừa đăng nhập trên một Zalo PC khác, nên phiên này đã bị đăng xuất. Zalo chỉ cho phép một phiên máy tính cho mỗi tài khoản.".into());
@@ -703,6 +730,10 @@ impl Engine {
 impl MainProcess {
     fn jar_clear(&self) {
         self.account.jar.clear_zalo();
+    }
+
+    fn session_summary(&self) -> String {
+        self.account.jar.session_summary()
     }
 }
 
@@ -874,6 +905,7 @@ pub fn engine_show_renderer(app: AppHandle, account: Option<String>) -> Result<(
 pub fn engine_switch_to_sqlite(app: AppHandle, account: Option<String>) -> Result<(), String> {
     let engine = engine_for(&app, account)?;
     if let Some(m) = engine.main_process() {
+        log::warn!("[{}] storage switched to SQLite from Settings — this signs the account out", engine.id());
         m.switch_storage(crate::main_process::StorageBackend::Sqlite);
     }
     engine.log_out();
@@ -1028,4 +1060,18 @@ pub fn clipboard_paste_files() -> Result<Vec<String>, String> {
 pub fn engine_replay(app: AppHandle, account: Option<String>) -> Result<Vec<Value>, String> {
     let engine = engine_for(&app, account)?;
     Ok(engine.replay().into_iter().map(|v| crate::account::tag_payload("compola://state", engine.id(), v)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::leading_error_code;
+
+    #[test]
+    fn reads_the_leading_error_code_only() {
+        assert_eq!(leading_error_code(br#"{"error_code":102,"error_message":"x"}"#), Some(102));
+        assert_eq!(leading_error_code(br#"{"error_code":-20,"data":{}}"#), Some(-20));
+        assert_eq!(leading_error_code(br#"{"error_code":0}"#), Some(0));
+        assert_eq!(leading_error_code(br#"{"data":{"error_code":102}}"#), None);
+        assert_eq!(leading_error_code(b"<html>"), None);
+    }
 }

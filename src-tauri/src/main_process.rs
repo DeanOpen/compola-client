@@ -313,7 +313,8 @@ impl MainProcess {
         }
     }
 
-    pub fn back_to_login(self: &Arc<Self>) {
+    pub fn back_to_login(self: &Arc<Self>, reason: &str) {
+        log::warn!("[{}] back to the sign-in page: {reason} (session cookie: {})", self.account.id(), self.has_session());
         self.reset_account_state();
         if let Some(h) = self.host() {
             h.load(Page::Login, &self.page_query(false));
@@ -339,7 +340,7 @@ impl MainProcess {
         let session = self.has_session();
         log::info!("renderer requested relaunch (account {}, session cookie: {session}) — restarting its renderers", self.account.id());
         if !session {
-            self.back_to_login();
+            self.back_to_login("relaunch requested without a session cookie");
             return;
         }
         self.reset_account_state();
@@ -352,7 +353,7 @@ impl MainProcess {
     /// Logout from the UI: clears the session cookies, then the login page.
     pub fn logout(self: &Arc<Self>) {
         self.jar().clear_zalo();
-        self.back_to_login();
+        self.back_to_login("signed out from Compola");
     }
 
     fn finish_close_dbs(&self) {
@@ -462,6 +463,7 @@ impl MainProcess {
             reg.handle("_electron_set-app-cookie", move |_, a| {
                 if let (Some(m), Some(value)) = (me1(), a.string_at(0)) {
                     let jar = m.jar();
+                    log::info!("session cookie set by Zalo (setAppCookie, account {}) → fp {}", m.account.id(), crate::net::cookies::value_fingerprint(&value));
                     // Replace any previous session cookie so exactly one per domain is sent.
                     jar.remove_named("zpw_sek");
                     for d in SESSION_COOKIE_DOMAINS {
@@ -477,6 +479,9 @@ impl MainProcess {
                         .string_at(3)
                         .or_else(|| a.str_at(2).and_then(|u| url::Url::parse(u).ok()).and_then(|u| u.host_str().map(str::to_owned)))
                         .unwrap_or_else(|| "zalo.me".into());
+                    if name == "zpw_sek" {
+                        log::info!("session cookie set by Zalo (setCookie on {domain}) → fp {}", crate::net::cookies::value_fingerprint(&value));
+                    }
                     m.jar().set(&name, &value, &domain, 365, false);
                 }
                 async { Ok(undef()) }
@@ -484,6 +489,7 @@ impl MainProcess {
             let me3 = me.clone();
             reg.handle("_electron_clear-cookie", move |_, _| {
                 if let Some(m) = me3() {
+                    log::warn!("[{}] Zalo cleared its cookies (clearCookie)", m.account.id());
                     m.jar().clear_zalo();
                 }
                 async { Ok(undef()) }
@@ -500,9 +506,11 @@ impl MainProcess {
                 async { Ok(undef()) }
             });
             let me2 = me.clone();
-            reg.handle("login", move |_, _| {
+            reg.handle("login", move |_, a| {
                 if let Some(m) = me2() {
-                    m.back_to_login();
+                    // Zalo's own sign-out (session refused, kicked, user's "Đăng xuất"): its arguments say which.
+                    let args = serde_json::to_string(&a).unwrap_or_default();
+                    m.back_to_login(&format!("Zalo signed out (ipc \"login\" {})", args.chars().take(200).collect::<String>()));
                 }
                 async { Ok(undef()) }
             });
@@ -534,6 +542,9 @@ impl MainProcess {
                         let mut st = m.state.lock();
                         st.session = payload.clone();
                         let empty = payload.as_ref().is_none_or(|p| p.is_null() || crate::values::is_undefined(p) || p.as_object().is_some_and(Map::is_empty));
+                        // Which window announced or dropped the session; the payload's keys only (it holds keys).
+                        let keys = payload.as_ref().and_then(Value::as_object).map(|o| o.keys().cloned().collect::<Vec<_>>().join(",")).unwrap_or_default();
+                        log::info!("[{}] session {} by {}{}", m.account.id(), if empty { "dropped" } else { "announced" }, host.label, if empty { String::new() } else { format!(" ({keys})") });
                         if empty {
                             st.announced_session = None;
                             vec![]
